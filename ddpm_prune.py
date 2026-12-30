@@ -54,6 +54,7 @@ parser.add_argument("--batch_size", type=int, default=128)
 parser.add_argument("--device", type=str, default='cpu')
 parser.add_argument("--pruner", type=str, default='taylor', choices=['taylor', 'random', 'magnitude', 'reinit', 'diff-pruning', 'mi'])
 
+parser.add_argument("--seed", type=int, default=0, help="random seed for pruning and calibration")
 parser.add_argument("--thr", type=float, default=0.05, help="threshold for diff-pruning")
 
 # MI pruner (closed-form Gaussian conditional MI). Set a weight to 0 to disable that term.
@@ -62,7 +63,7 @@ parser.add_argument("--mi_w_adjacency", type=float, default=1.0, help="weight of
 parser.add_argument("--mi_w_mid", type=float, default=1.0, help="weight of the mid-range-MI term (channel vs a layer halfway to the output)")
 parser.add_argument("--mi_mid_alpha", type=float, default=0.5, help="how far downstream the mid-range target sits, as a fraction of the remaining depth")
 parser.add_argument("--mi_num_batches", type=int, default=32, help="number of calibration forward passes (each = batch_size images) for the MI pruner")
-parser.add_argument("--mi_num_locations", type=int, default=4, help="spatial locations sampled per image for the adjacency and mid-range terms")
+parser.add_argument("--mi_num_locations", type=int, default=32, help="spatial locations sampled per image for the adjacency and mid-range terms")
 parser.add_argument("--mi_out_grid", type=int, default=1, help="per-channel gxg pooled descriptor for the whole-layer output term (1=well-conditioned; 2 keeps spatial but needs ~3x more images)")
 parser.add_argument("--mi_out_target_pool", type=int, default=8, help="pooled grid of the output target for the output term")
 parser.add_argument("--mi_shrinkage", type=float, default=1e-3, help="ridge shrinkage on the covariance for the Gaussian MI estimate")
@@ -75,6 +76,33 @@ batch_size = args.batch_size
 dataset = args.dataset
 
 if __name__=='__main__':
+    import random
+    import numpy as np
+
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(args.seed)
+
+    def _seed_worker(worker_id):
+        worker_seed = (args.seed + worker_id) % (2**32)
+        np.random.seed(worker_seed)
+        random.seed(worker_seed)
+        torch.manual_seed(worker_seed)
+
+    cfg_msg = f"[Config] pruner={args.pruner} ratio={args.pruning_ratio} batch_size={args.batch_size} seed={args.seed}"
+    if args.pruner == 'diff-pruning':
+        cfg_msg += f" thr={args.thr}"
+    elif args.pruner == 'mi':
+        cfg_msg += (
+            f" w_out={args.mi_w_output} w_adj={args.mi_w_adjacency} w_mid={args.mi_w_mid}"
+            f" mid_alpha={args.mi_mid_alpha} num_batches={args.mi_num_batches}"
+            f" num_locations={args.mi_num_locations} out_grid={args.mi_out_grid}"
+            f" out_target_pool={args.mi_out_target_pool} shrinkage={args.mi_shrinkage}"
+            f" max_timestep={args.mi_max_timestep} use_magnitude={args.mi_use_magnitude}"
+        )
+    print(cfg_msg)
 
     cifar_transform = T.Compose([
         T.RandomHorizontalFlip(),
@@ -86,8 +114,10 @@ if __name__=='__main__':
     if args.pruner in ['taylor', 'diff-pruning', 'mi']:
         dataset = utils.get_dataset(args.dataset, transform=cifar_transform)
         print(f"Dataset size: {len(dataset)}")
+        dl_generator = torch.Generator().manual_seed(args.seed)
         train_dataloader = torch.utils.data.DataLoader(
-            dataset, batch_size=args.batch_size, shuffle=True, num_workers=4, drop_last=True
+            dataset, batch_size=args.batch_size, shuffle=True, num_workers=4,
+            drop_last=True, worker_init_fn=_seed_worker, generator=dl_generator,
         )
         import torch_pruning as tp
         clean_images = next(iter(train_dataloader))
@@ -156,7 +186,6 @@ if __name__=='__main__':
         base_macs, base_params = tp.utils.count_ops_and_params(model, example_inputs)
         model.zero_grad()
         model.eval()
-        import random
 
         if args.pruner in ['taylor', 'diff-pruning']:
             loss_max = 0
@@ -244,7 +273,7 @@ if __name__=='__main__':
     )
     pipeline.set_progress_bar_config(disable=True)
     with torch.no_grad():
-        generator = torch.Generator(device=pipeline.device).manual_seed(0)
+        generator = torch.Generator(device=pipeline.device).manual_seed(args.seed)
         pipeline.to(args.device)
         vis_batch_size = min(args.batch_size, 64)
         images = pipeline(num_inference_steps=100, batch_size=vis_batch_size, generator=generator, output_type="numpy").images

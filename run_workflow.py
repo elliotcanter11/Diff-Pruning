@@ -63,6 +63,113 @@ ALL_METHODS = [
     "mi_combined_mag",
 ]
 
+# Single source of truth for pruning/MI defaults (matched to ddpm_prune.py)
+DEFAULT_PRUNE_ARGS = {
+    "seed": 0,
+    "thr": 0.05,
+    "mi_num_batches": 32,
+    "mi_num_locations": 32,
+    "mi_max_timestep": 450,
+    "mi_out_target_pool": 8,
+    "mi_out_grid": 1,
+    "mi_mid_alpha": 0.5,
+    "mi_shrinkage": 1e-3,
+}
+
+
+def add_shared_prune_args(parser):
+    """Add pruning/MI CLI arguments shared between run_workflow.py and run_sweep.py."""
+    parser.add_argument("--seed", type=int, default=DEFAULT_PRUNE_ARGS["seed"], help="Random seed for pruning/calibration")
+    parser.add_argument("--thr", type=float, default=DEFAULT_PRUNE_ARGS["thr"], help="Threshold for diff-pruning stopping criterion")
+    parser.add_argument("--mi_num_batches", type=int, default=DEFAULT_PRUNE_ARGS["mi_num_batches"], help="Number of calibration batches for MI")
+    parser.add_argument("--mi_num_locations", type=int, default=DEFAULT_PRUNE_ARGS["mi_num_locations"], help="Spatial locations sampled per image for MI")
+    parser.add_argument("--mi_max_timestep", type=int, default=DEFAULT_PRUNE_ARGS["mi_max_timestep"], help="Maximum timestep sampled for MI calibration (0 = full schedule)")
+    parser.add_argument("--mi_out_target_pool", type=int, default=DEFAULT_PRUNE_ARGS["mi_out_target_pool"], help="Pooled grid size of output target for MI (e.g. 8 or 4)")
+    parser.add_argument("--mi_out_grid", type=int, default=DEFAULT_PRUNE_ARGS["mi_out_grid"], help="Per-channel gxg pooled descriptor for the output MI term")
+    parser.add_argument("--mi_mid_alpha", type=float, default=DEFAULT_PRUNE_ARGS["mi_mid_alpha"], help="Mid-range MI target offset as a fraction of remaining depth")
+    parser.add_argument("--mi_shrinkage", type=float, default=DEFAULT_PRUNE_ARGS["mi_shrinkage"], help="Ridge shrinkage on covariance for Gaussian MI estimate")
+
+
+def get_git_sha():
+    """Return short git SHA (with '-dirty' suffix if working tree is modified)."""
+    try:
+        sha = subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"], cwd=_repo_root, text=True, stderr=subprocess.DEVNULL
+        ).strip()
+        dirty = subprocess.call(
+            ["git", "diff", "--quiet"], cwd=_repo_root, stderr=subprocess.DEVNULL
+        ) != 0
+        return f"{sha}-dirty" if dirty else sha
+    except Exception:
+        return "unknown"
+
+
+def prune_batch_size_for(cfg):
+    return 256 if cfg["pruner"] == "mi" else 128
+
+
+def build_prune_config(method_name, cfg, args, ratio):
+    """Build a canonical dict of every hyperparameter that affects pruning output."""
+    config = {
+        "method": method_name,
+        "pruner": cfg["pruner"],
+        "ratio": ratio,
+        "model_path": args.model_path,
+        "dataset": args.dataset,
+        "batch_size": prune_batch_size_for(cfg),
+        "seed": args.seed,
+    }
+    if cfg["pruner"] == "diff-pruning":
+        config["thr"] = args.thr
+    elif cfg["pruner"] == "mi":
+        config.update({
+            "mi_w_output": cfg["w_out"],
+            "mi_w_adjacency": cfg["w_adj"],
+            "mi_w_mid": cfg["w_mid"],
+            "mi_use_magnitude": bool(cfg.get("use_mag", False)),
+            "mi_num_batches": args.mi_num_batches,
+            "mi_num_locations": args.mi_num_locations,
+            "mi_max_timestep": args.mi_max_timestep,
+            "mi_out_target_pool": args.mi_out_target_pool,
+            "mi_out_grid": args.mi_out_grid,
+            "mi_mid_alpha": args.mi_mid_alpha,
+            "mi_shrinkage": args.mi_shrinkage,
+        })
+    return config
+
+
+def build_train_config(args, iters):
+    """Build a canonical dict of finetuning hyperparameters."""
+    return {
+        "iters": iters,
+        "train_batch_size": args.train_batch_size,
+        "dataset": args.dataset,
+        "resolution": 32,
+        "learning_rate": 2e-4,
+        "lr_warmup_steps": 0,
+        "adam_weight_decay": 0.0,
+        "dropout": 0.1,
+        "mixed_precision": "fp16",
+        "use_ema": args.use_ema,
+        "ema_max_decay": 0.9999 if args.use_ema else None,
+        "train_seed": 42,
+    }
+
+
+def build_eval_config(args, n_samples):
+    """Build a canonical dict of sampling parameters affecting generated images."""
+    return {
+        "ddim_steps": args.ddim_steps,
+        "skip_type": "uniform",
+        "sample_seed": 0,
+        "n_samples": n_samples,
+    }
+
+
+def meta_config_matches(meta, key, expected):
+    """Check whether meta[key] exactly matches expected config dict."""
+    return isinstance(meta.get(key), dict) and meta[key] == expected
+
 METHOD_CONFIGS = {
     "magnitude": {
         "pruner": "magnitude",
@@ -336,7 +443,7 @@ def ensure_baseline_samples(args):
 def run_pruning(method_name, cfg, args, save_path):
     """Run ddpm_prune.py and parse output metrics."""
     os.makedirs(save_path, exist_ok=True)
-    prune_bs = 256 if cfg["pruner"] == "mi" else 128
+    prune_bs = prune_batch_size_for(cfg)
 
     cmd = (
         f"python ddpm_prune.py "
@@ -346,6 +453,7 @@ def run_pruning(method_name, cfg, args, save_path):
         f"--pruning_ratio {args.ratio} "
         f"--batch_size {prune_bs} "
         f"--pruner {cfg['pruner']} "
+        f"--seed {args.seed} "
         f"--device {args.device}"
     )
     if cfg["pruner"] == "mi":
@@ -353,23 +461,24 @@ def run_pruning(method_name, cfg, args, save_path):
             f" --mi_w_output {cfg['w_out']}"
             f" --mi_w_adjacency {cfg['w_adj']}"
             f" --mi_w_mid {cfg['w_mid']}"
+            f" --mi_mid_alpha {args.mi_mid_alpha}"
             f" --mi_num_batches {args.mi_num_batches}"
             f" --mi_num_locations {args.mi_num_locations}"
+            f" --mi_out_grid {args.mi_out_grid}"
+            f" --mi_out_target_pool {args.mi_out_target_pool}"
+            f" --mi_shrinkage {args.mi_shrinkage}"
+            f" --mi_max_timestep {args.mi_max_timestep}"
         )
         if cfg.get("use_mag", False):
             cmd += " --mi_use_magnitude"
-        if getattr(args, "mi_max_timestep", None) is not None:
-            cmd += f" --mi_max_timestep {args.mi_max_timestep}"
-        if getattr(args, "mi_out_target_pool", None) is not None:
-            cmd += f" --mi_out_target_pool {args.mi_out_target_pool}"
     elif cfg["pruner"] == "diff-pruning":
         cmd += f" --thr {args.thr}"
 
     out = run_command(cmd, desc=f"Pruning with {method_name} ({cfg['desc']})", capture=True)
     
-    # Print the summary portions of stdout (params, macs, diagnostic)
+    # Print the summary portions of stdout (params, macs, config, diagnostic)
     for line in out.splitlines():
-        if any(keyword in line for keyword in ["#Params:", "#MACS:", "[MIImportance]", "Jaccard", "Spearman"]):
+        if any(keyword in line for keyword in ["[Config]", "#Params:", "#MACS:", "[MIImportance]", "Jaccard", "Spearman"]):
             print(line)
 
     params = parse_metric(r"#Params:.*=>\s*([\d.]+)\s*M", out)
@@ -588,14 +697,8 @@ def parse_args():
     parser.add_argument("--save_json", type=str, default=None, help="Path to save results JSON (default: <run_dir>/results.json)")
     parser.add_argument("--use_ema", action="store_true", default=False, help="Enable EMA during finetuning (default: False; uses final checkpoint)")
 
-    # Diff-pruning hyperparams
-    parser.add_argument("--thr", type=float, default=0.05, help="Threshold for diff-pruning stopping criterion")
-
-    # MI hyperparams
-    parser.add_argument("--mi_num_batches", type=int, default=32, help="Number of calibration batches for MI")
-    parser.add_argument("--mi_num_locations", type=int, default=32, help="Spatial locations sampled per image for MI")
-    parser.add_argument("--mi_max_timestep", type=int, default=450, help="Maximum timestep sampled for MI calibration")
-    parser.add_argument("--mi_out_target_pool", type=int, default=8, help="Pooled grid size of output target for MI (e.g. 8 or 4)")
+    # Shared pruning / MI hyperparams (matches ddpm_prune.py defaults)
+    add_shared_prune_args(parser)
 
     return parser.parse_args()
 
@@ -603,6 +706,7 @@ def parse_args():
 def main():
     args = parse_args()
     start_jupyterhub_heartbeat()
+    git_sha = get_git_sha()
 
     # Determine methods to run
     if "all" in args.methods:
@@ -622,6 +726,8 @@ def main():
     log(f"SSIM samples  : {args.ssim_samples}")
     log(f"Compute FID   : {args.compute_fid} (samples: {args.fid_samples if args.compute_fid else 'N/A'})")
     log(f"Use EMA       : {args.use_ema}")
+    log(f"Seed          : {args.seed}")
+    log(f"Git SHA       : {git_sha}")
     log(f"Device        : {args.device}")
 
     # Check / setup environment
@@ -651,58 +757,63 @@ def main():
         # Step 1: Pruning
         t0 = time.time()
         pruned_ckpt = os.path.join(prune_dir, "pruned", "unet_pruned.pth")
-        prune_matches = (
-            meta.get("ratio") == args.ratio
-            and meta.get("model_path") == args.model_path
-            and "prune_metrics" in meta
-        )
-        if cfg["pruner"] == "diff-pruning":
-            prune_matches = prune_matches and (meta.get("thr") == args.thr)
+        prune_cfg = build_prune_config(name, cfg, args, args.ratio)
+        prune_matches = meta_config_matches(meta, "prune_config", prune_cfg)
 
         if args.resume and os.path.exists(pruned_ckpt) and prune_matches:
-            log(f"  [Resume] Reusing pruned model & metrics (ratio={args.ratio}). Skipping pruning.")
+            log(f"  [Resume] Reusing pruned model & metrics (config matches).")
             prune_metrics = meta["prune_metrics"]
         else:
             prune_metrics = run_pruning(name, cfg, args, prune_dir)
-            meta["ratio"] = args.ratio
-            meta["model_path"] = args.model_path
-            if cfg["pruner"] == "diff-pruning":
-                meta["thr"] = args.thr
+            meta["prune_config"] = prune_cfg
+            meta["git_sha"] = git_sha
             meta["prune_metrics"] = prune_metrics
+            meta.pop("train_config", None)
+            meta.pop("eval_config", None)
+            meta.pop("ssim", None)
+            meta.pop("fid", None)
             save_method_meta(method_dir, meta)
 
         # Step 2: Finetuning
+        train_cfg = build_train_config(args, args.iters)
         if not args.skip_finetune:
             expected_ckpt = os.path.join(
                 finetune_dir, "pruned",
                 "unet_ema_pruned.pth" if args.use_ema else "unet_pruned.pth"
             )
-            finetune_matches = (
-                meta.get("iters") == args.iters
-                and meta.get("use_ema") == args.use_ema
-            )
+            finetune_matches = meta_config_matches(meta, "train_config", train_cfg)
             if args.resume and os.path.exists(expected_ckpt) and finetune_matches:
                 log(f"  [Resume] Reusing finetuned model ({args.iters} iters, EMA={'on' if args.use_ema else 'off'}). Skipping finetuning.")
             else:
                 run_finetuning(name, prune_dir, finetune_dir, args)
-                meta["iters"] = args.iters
-                meta["use_ema"] = args.use_ema
+                meta["train_config"] = train_cfg
+                meta["git_sha"] = git_sha
+                meta.pop("eval_config", None)
+                meta.pop("ssim", None)
+                meta.pop("fid", None)
                 save_method_meta(method_dir, meta)
         else:
             log("Skipping finetuning (--skip_finetune is set).")
 
         # Step 3: Sampling
         existing_samples = count_images_in_dir(sample_dir)
+        eval_cfg = build_eval_config(args, n_samples)
+        prev_eval = meta.get("eval_config", {})
         sample_matches = (
-            meta.get("ddim_steps") == args.ddim_steps
+            isinstance(prev_eval, dict)
+            and prev_eval.get("ddim_steps") == eval_cfg["ddim_steps"]
+            and prev_eval.get("skip_type") == eval_cfg["skip_type"]
+            and prev_eval.get("sample_seed") == eval_cfg["sample_seed"]
             and existing_samples >= n_samples
         )
         if args.resume and not args.force_resample and sample_matches:
             log(f"  [Resume] Reusing {existing_samples} existing samples (target: {n_samples}, ddim_steps: {args.ddim_steps}). Skipping sampling.")
         else:
             run_sampling(name, finetune_dir, prune_dir, sample_dir, n_samples, args)
-            meta["ddim_steps"] = args.ddim_steps
+            meta["eval_config"] = eval_cfg
             meta["sample_count"] = count_images_in_dir(sample_dir)
+            meta.pop("ssim", None)
+            meta.pop("fid", None)
             save_method_meta(method_dir, meta)
 
         # Step 4: SSIM Evaluation
@@ -765,10 +876,25 @@ def main():
         json.dump(
             clean_for_json({
                 "config": {
+                    "git_sha": git_sha,
                     "ratio": args.ratio,
                     "iters": args.iters,
+                    "use_ema": args.use_ema,
+                    "seed": args.seed,
+                    "thr": args.thr,
                     "ssim_samples": args.ssim_samples,
                     "compute_fid": args.compute_fid,
+                    "fid_samples": args.fid_samples if args.compute_fid else None,
+                    "ddim_steps": args.ddim_steps,
+                    "model_path": args.model_path,
+                    "dataset": args.dataset,
+                    "mi_num_batches": args.mi_num_batches,
+                    "mi_num_locations": args.mi_num_locations,
+                    "mi_max_timestep": args.mi_max_timestep,
+                    "mi_out_target_pool": args.mi_out_target_pool,
+                    "mi_out_grid": args.mi_out_grid,
+                    "mi_mid_alpha": args.mi_mid_alpha,
+                    "mi_shrinkage": args.mi_shrinkage,
                     "device": args.device,
                 },
                 "results": results,
