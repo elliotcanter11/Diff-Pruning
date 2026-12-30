@@ -68,6 +68,7 @@ parser.add_argument("--mi_out_grid", type=int, default=1, help="per-channel gxg 
 parser.add_argument("--mi_out_target_pool", type=int, default=8, help="pooled grid of the output target for the output term")
 parser.add_argument("--mi_shrinkage", type=float, default=1e-3, help="ridge shrinkage on the covariance for the Gaussian MI estimate")
 parser.add_argument("--mi_use_magnitude", action="store_true", help="scale MI importance by channel weight magnitude")
+parser.add_argument("--mi_mag_in_greedy", action="store_true", help="multiply live CMI scores by channel weight magnitude inside greedy elimination")
 parser.add_argument("--mi_max_timestep", type=int, default=450, help="maximum timestep sampled for MI calibration (default 450, matching diff-pruning cutoff)")
 
 args = parser.parse_args()
@@ -101,6 +102,7 @@ if __name__=='__main__':
             f" num_locations={args.mi_num_locations} out_grid={args.mi_out_grid}"
             f" out_target_pool={args.mi_out_target_pool} shrinkage={args.mi_shrinkage}"
             f" max_timestep={args.mi_max_timestep} use_magnitude={args.mi_use_magnitude}"
+            f" mag_in_greedy={args.mi_mag_in_greedy}"
         )
     print(cfg_msg)
 
@@ -158,6 +160,7 @@ if __name__=='__main__':
                 shrinkage=args.mi_shrinkage,
                 prune_ratio=args.pruning_ratio,
                 use_magnitude=args.mi_use_magnitude,
+                mag_in_greedy=args.mi_mag_in_greedy,
             )
         else:
             raise NotImplementedError

@@ -139,7 +139,10 @@ class MIImportance(tp.importance.Importance):
                  num_locations=4, out_grid=1, out_target_pool=8,
                  shrinkage=1e-3, target_dim_cap=512, num_freqs=4,
                  mid_alpha=0.5, prune_ratio=0.0, normalizer="mean",
-                 use_magnitude=False):
+                 use_magnitude=False, mag_in_greedy=False):
+        assert not (use_magnitude and mag_in_greedy), (
+            "use_magnitude and mag_in_greedy cannot both be True"
+        )
         self.w_output = w_output
         self.w_adjacency = w_adjacency
         self.w_mid = w_mid
@@ -153,6 +156,7 @@ class MIImportance(tp.importance.Importance):
         self.prune_ratio = prune_ratio
         self.normalizer = normalizer
         self.use_magnitude = use_magnitude
+        self.mag_in_greedy = mag_in_greedy
 
         self._out_fns, self._in_fns = _prune_fn_sets()
         self.device = torch.device("cpu")
@@ -161,11 +165,13 @@ class MIImportance(tp.importance.Importance):
         # capture buffers
         self._loc_buf = {}     # conv -> (M_loc, C)     per-(image,location) samples
         self._img_buf = {}     # conv -> (N_img, C*g*g) per-image pooled descriptors
-        self._order = {}       # conv -> forward-execution index (for the mid term)
+        self._order = {}       # conv -> forward-execution index (for adjacency/mid)
+        self._shapes = {}      # conv -> (H, W) spatial resolution (for unique pixel sampling)
         self._handles = []
         self._coords = None
         self._coords_buf, self._loc_t_buf, self._img_t_buf, self._out_buf = [], [], [], []
         self._loc_cond = self._img_cond = self._out_target = None
+        self._loc_coords = None
         self._finalized = False
 
         self._diag = []        # (n_channels, jaccard, spearman) per group
@@ -219,6 +225,7 @@ class MIImportance(tp.importance.Importance):
                 return
             if module not in self._order:
                 self._order[module] = len(self._order)
+                self._shapes[module] = (out.shape[2], out.shape[3])
             if self._want_loc:
                 self._loc_buf[module].append(self._gather(out).detach().half().cpu())
             if self.w_output != 0:
@@ -253,6 +260,7 @@ class MIImportance(tp.importance.Importance):
         if self._want_loc and len(self._loc_t_buf):
             lt = torch.cat(self._loc_t_buf) / t_max
             coords = torch.cat(self._coords_buf)
+            self._loc_coords = coords.view(-1, self.L, 2)
             self._loc_cond = torch.cat([_timestep_embedding(lt, self.num_freqs),
                                         _loc_embedding(coords)], dim=1)
             for m, ch in self._loc_buf.items():
@@ -276,9 +284,10 @@ class MIImportance(tp.importance.Importance):
         self._handles = []
         self._convs = set()
         self._coupled_map = {}
-        self._loc_buf, self._img_buf, self._order = {}, {}, {}
+        self._loc_buf, self._img_buf, self._order, self._shapes = {}, {}, {}, {}
         self._coords_buf, self._loc_t_buf, self._img_t_buf, self._out_buf = [], [], [], []
         self._loc_cond = self._img_cond = self._out_target = None
+        self._loc_coords = None
         self._coords = None
         self._finalized = False
         return self
@@ -304,13 +313,14 @@ class MIImportance(tp.importance.Importance):
         tr = torch.diagonal(S).mean()
         return torch.linalg.inv(S + self.shrinkage * tr * torch.eye(d, device=S.device, dtype=S.dtype))
 
-    def _greedy(self, terms, C):
+    def _greedy(self, terms, C, mag=None):
         """True one-at-a-time greedy elimination (the redundancy-correct form,
         i.e. TERC): repeatedly drop the channel with the LOWEST conditional MI
         given the channels still kept, recomputing after each removal -- so a
         channel stops looking redundant the moment its duplicate is gone, and
         exactly one of a redundant pair survives. Importance = removal order
-        (removed first = least important = pruned first)."""
+        (removed first = least important = pruned first). If `mag` is provided,
+        it scales the live combined CMI score inside each step."""
         dev = self.device
         kept = list(range(C))
         imp = torch.zeros(C, device=dev)
@@ -330,6 +340,8 @@ class MIImportance(tp.importance.Importance):
                 full = torch.linalg.slogdet(_diag_blocks(self._sub_inv(Cov, full_idx), nk, b))[1]
                 cmi = (0.5 * (full - base)).clamp(min=0.0)
                 combined = combined + t['w'] * self._normalize(cmi)
+            if mag is not None:
+                combined = (combined + _EPS) * self._normalize(mag[kt])
             j = int(torch.argmin(combined))
             imp[kept[j]] = order
             kept.pop(j)
@@ -377,22 +389,50 @@ class MIImportance(tp.importance.Importance):
         j = i + max(1, math.ceil(self.mid_alpha * (n - 1 - i)))
         return ordered[j] if j < n else None
 
-    def _loc_term(self, loc_act, targets, w):
+    def _unique_loc_mask(self, modules):
+        """Boolean mask over (N_img * L,) rows keeping at most one sample per
+        (image, pixel) at the coarsest spatial grid among `modules`."""
+        shapes = [self._shapes[m] for m in modules if m in self._shapes]
+        if not shapes or self._loc_coords is None:
+            return None
+        h_min = min(h for h, _ in shapes)
+        w_min = min(w for _, w in shapes)
+        ys = (self._loc_coords[..., 0] * h_min).long().clamp_(0, h_min - 1)
+        xs = (self._loc_coords[..., 1] * w_min).long().clamp_(0, w_min - 1)
+        pix = ys * w_min + xs                          # (N_img, L)
+        order = torch.argsort(pix, dim=1, stable=True)
+        sorted_pix = pix.gather(1, order)
+        is_first = torch.ones_like(sorted_pix, dtype=torch.bool)
+        is_first[:, 1:] = sorted_pix[:, 1:] != sorted_pix[:, :-1]
+        return torch.zeros_like(is_first).scatter_(1, order, is_first).reshape(-1)
+
+    def _loc_term(self, loc_act, targets, w, source_convs=(), expand_coupled=False):
         """Per-location Gaussian CMI term: X = channels at the sampled
         locations (summed across group convs if coupled), target = `targets`' values
-        at the SAME (normalised) locations (summed if coupled). Shared by the adjacency
-        and mid-range terms -- they differ only in how far downstream the target layer sits."""
+        at the SAME (normalised) locations. Duplicate (image, pixel) rows at the
+        coarsest participating grid are dropped to prevent oversampling at small HxW."""
         dev = self.device
-        Xz = _zscore(loc_act)
-        t_mats = []
+        t_mats, used_targets = [], []
         for m in targets:
-            coupled = [c for c in self._coupled_map.get(m, (m,)) if self._loc_buf.get(c) is not None]
-            t_act = sum(self._loc_buf[c].float().to(dev) for c in coupled)
-            t_mats.append(t_act)
+            if expand_coupled:
+                coupled = [c for c in self._coupled_map.get(m, (m,)) if self._loc_buf.get(c) is not None]
+            else:
+                coupled = [m] if self._loc_buf.get(m) is not None else []
+            if not coupled:
+                continue
+            t_mats.append(sum(self._loc_buf[c].float().to(dev) for c in coupled))
+            used_targets.extend(coupled)
         T = torch.cat(t_mats, 1) if len(t_mats) > 1 else t_mats[0]
+        cond = self._loc_cond.to(dev)
+        mask = self._unique_loc_mask(list(source_convs) + used_targets)
+        if mask is not None:
+            m_dev = mask.to(dev)
+            loc_act = loc_act[m_dev]
+            cond = cond[m_dev]
+            T = T[m_dev]
         if T.shape[1] > self.target_dim_cap:
             T = T[:, torch.randperm(T.shape[1], device=dev)[: self.target_dim_cap]]
-        t = self._prep_cov(Xz, _zscore(self._loc_cond.to(dev)), _zscore(T))
+        t = self._prep_cov(_zscore(loc_act), _zscore(cond), _zscore(T))
         t['w'], t['block'] = w, 1
         return t
 
@@ -403,8 +443,14 @@ class MIImportance(tp.importance.Importance):
         for dep, idxs in group:
             layer = dep.target.module
             if dep.handler in self._out_fns and layer in self._convs:
+                sorted_idxs = sorted(set(idxs))
                 if root_idxs is None:
-                    root_idxs = idxs
+                    root_idxs = sorted_idxs
+                else:
+                    assert sorted_idxs == root_idxs, (
+                        f"MIImportance: mismatched root channel indices in group "
+                        f"({sorted_idxs[:5]}.. vs {root_idxs[:5]}..)"
+                    )
                 if layer not in root_convs:
                     root_convs.append(layer)
             elif dep.handler in self._in_fns and layer in self._convs:
@@ -413,25 +459,30 @@ class MIImportance(tp.importance.Importance):
         if not root_convs:
             return self._magnitude_fallback(group, sorted(set(next(iter(group))[1])))
 
-        root_idxs = sorted(set(root_idxs))
         dev = self.device
         try:
             terms = []
             has_loc = all(self._loc_buf.get(m) is not None for m in root_convs)
             anchor = max(root_convs, key=lambda m: self._order.get(m, 0))
+            anchor_order = self._order.get(anchor, -1)
 
             if has_loc and (self.w_adjacency != 0 or self.w_mid != 0):
                 loc_act = sum(self._loc_buf[m][:, root_idxs].float().to(dev) for m in root_convs)
 
                 if self.w_adjacency != 0:
-                    tgts = [c for c in consumers if self._loc_buf.get(c) is not None]
+                    # Only keep consumers strictly downstream of the fused residual anchor
+                    # so identity-skip groups cannot leak future->past correlation (e.g. r1.conv2 -> r1.conv1).
+                    tgts = [c for c in consumers
+                            if self._loc_buf.get(c) is not None and self._order.get(c, -1) > anchor_order]
                     if tgts:
-                        terms.append(self._loc_term(loc_act, tgts, self.w_adjacency))
+                        terms.append(self._loc_term(loc_act, tgts, self.w_adjacency,
+                                                    source_convs=root_convs, expand_coupled=False))
 
                 if self.w_mid != 0:
                     mid = self._mid_target(anchor)
                     if mid is not None:
-                        terms.append(self._loc_term(loc_act, [mid], self.w_mid))
+                        terms.append(self._loc_term(loc_act, [mid], self.w_mid,
+                                                    source_convs=root_convs, expand_coupled=True))
 
             if self.w_output != 0 and all(self._img_buf.get(m) is not None for m in root_convs) and self._out_target is not None:
                 b = self.g * self.g
@@ -445,9 +496,10 @@ class MIImportance(tp.importance.Importance):
 
             if not terms:
                 return self._magnitude_fallback(group, root_idxs)
-            imp = self._greedy(terms, len(root_idxs))
+            mag = (sum(self._mag(m, root_idxs) for m in root_convs)
+                   if (self.mag_in_greedy or self.use_magnitude) else None)
+            imp = self._greedy(terms, len(root_idxs), mag=mag if self.mag_in_greedy else None)
             if self.use_magnitude:
-                mag = sum(self._mag(m, root_idxs) for m in root_convs)
                 imp = self._normalize(imp) * (mag / (mag.mean() + _EPS))
             self._record_overlap(root_convs, root_idxs, imp)
             return imp

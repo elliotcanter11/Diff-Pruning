@@ -61,6 +61,7 @@ ALL_METHODS = [
     "mi_mid_output",
     "mi_mid_output_mag",
     "mi_combined_mag",
+    "mi_combined_cmi_mag",
 ]
 
 # Single source of truth for pruning/MI defaults (matched to ddpm_prune.py)
@@ -127,6 +128,7 @@ def build_prune_config(method_name, cfg, args, ratio):
             "mi_w_adjacency": cfg["w_adj"],
             "mi_w_mid": cfg["w_mid"],
             "mi_use_magnitude": bool(cfg.get("use_mag", False)),
+            "mi_mag_in_greedy": bool(cfg.get("mag_in_greedy", False)),
             "mi_num_batches": args.mi_num_batches,
             "mi_num_locations": args.mi_num_locations,
             "mi_max_timestep": args.mi_max_timestep,
@@ -237,6 +239,15 @@ METHOD_CONFIGS = {
         "w_mid": 1.0,
         "use_mag": True,
         "desc": "Full multiscale MI ladder (1.0 adj + 1.0 mid + 1.0 out) scaled by magnitude",
+    },
+    "mi_combined_cmi_mag": {
+        "pruner": "mi",
+        "w_out": 1.0,
+        "w_adj": 1.0,
+        "w_mid": 1.0,
+        "use_mag": False,
+        "mag_in_greedy": True,
+        "desc": "Full multiscale MI ladder multiplying live CMI by magnitude inside greedy elimination",
     },
 }
 
@@ -471,6 +482,8 @@ def run_pruning(method_name, cfg, args, save_path):
         )
         if cfg.get("use_mag", False):
             cmd += " --mi_use_magnitude"
+        if cfg.get("mag_in_greedy", False):
+            cmd += " --mi_mag_in_greedy"
     elif cfg["pruner"] == "diff-pruning":
         cmd += f" --thr {args.thr}"
 
