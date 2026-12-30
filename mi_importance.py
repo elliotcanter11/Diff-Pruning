@@ -137,8 +137,9 @@ class MIImportance(tp.importance.Importance):
 
     def __init__(self, w_output=1.0, w_adjacency=1.0, w_mid=1.0,
                  num_locations=4, out_grid=1, out_target_pool=8,
-                 shrinkage=1e-2, target_dim_cap=512, num_freqs=4,
-                 mid_alpha=0.5, prune_ratio=0.0, normalizer="mean"):
+                 shrinkage=1e-3, target_dim_cap=512, num_freqs=4,
+                 mid_alpha=0.5, prune_ratio=0.0, normalizer="mean",
+                 use_magnitude=False):
         self.w_output = w_output
         self.w_adjacency = w_adjacency
         self.w_mid = w_mid
@@ -151,6 +152,7 @@ class MIImportance(tp.importance.Importance):
         self.num_freqs = num_freqs
         self.prune_ratio = prune_ratio
         self.normalizer = normalizer
+        self.use_magnitude = use_magnitude
 
         self._out_fns, self._in_fns = _prune_fn_sets()
         self.device = torch.device("cpu")
@@ -175,7 +177,15 @@ class MIImportance(tp.importance.Importance):
         except StopIteration:
             pass
         ignored = set(ignored_layers)
+        self._coupled_map = {}
         for m in model.modules():
+            if m.__class__.__name__ == "ResnetBlock2D":
+                convs = [m.conv2]
+                if hasattr(m, "conv_shortcut") and m.conv_shortcut is not None:
+                    convs.append(m.conv_shortcut)
+                if len(convs) > 1:
+                    for c in convs:
+                        self._coupled_map[c] = tuple(convs)
             if m in ignored or not isinstance(m, nn.Conv2d):
                 continue
             self._convs.add(m)
@@ -265,6 +275,7 @@ class MIImportance(tp.importance.Importance):
             h.remove()
         self._handles = []
         self._convs = set()
+        self._coupled_map = {}
         self._loc_buf, self._img_buf, self._order = {}, {}, {}
         self._coords_buf, self._loc_t_buf, self._img_t_buf, self._out_buf = [], [], [], []
         self._loc_cond = self._img_cond = self._out_target = None
@@ -332,16 +343,21 @@ class MIImportance(tp.importance.Importance):
         return s[idxs].to(self.device)
 
     def _magnitude_fallback(self, group, idxs):
+        mags = []
         for dep, _ in group:
             layer = dep.target.module
             if dep.handler in self._out_fns and isinstance(layer, (nn.Conv2d, nn.Linear)):
-                return self._mag(layer, idxs)
+                mags.append(self._mag(layer, idxs))
+        if mags:
+            return sum(mags)
         return torch.ones(len(idxs), device=self.device)
 
-    def _record_overlap(self, root, idxs, mi_imp):
+    def _record_overlap(self, root_convs, idxs, mi_imp):
         if self.prune_ratio <= 0:
             return
-        mag = self._mag(root, idxs)
+        if not isinstance(root_convs, (list, tuple, set)):
+            root_convs = [root_convs]
+        mag = sum(self._mag(m, idxs) for m in root_convs)
         k = max(1, int(round(len(idxs) * self.prune_ratio)))
         mi_cut = set(mi_imp.argsort()[:k].tolist())        # lowest-MI = pruned
         mag_cut = set(mag.argsort()[:k].tolist())
@@ -361,14 +377,19 @@ class MIImportance(tp.importance.Importance):
         j = i + max(1, math.ceil(self.mid_alpha * (n - 1 - i)))
         return ordered[j] if j < n else None
 
-    def _loc_term(self, root, root_idxs, targets, w):
-        """Per-location Gaussian CMI term: X = root's channels at the sampled
-        locations, target = `targets`' values at the SAME (normalised) locations.
-        Shared by the adjacency and mid-range terms -- they differ only in how
-        far downstream the target layer sits."""
+    def _loc_term(self, loc_act, targets, w):
+        """Per-location Gaussian CMI term: X = channels at the sampled
+        locations (summed across group convs if coupled), target = `targets`' values
+        at the SAME (normalised) locations (summed if coupled). Shared by the adjacency
+        and mid-range terms -- they differ only in how far downstream the target layer sits."""
         dev = self.device
-        Xz = _zscore(self._loc_buf[root][:, root_idxs].float().to(dev))
-        T = torch.cat([self._loc_buf[m] for m in targets], 1).float().to(dev)
+        Xz = _zscore(loc_act)
+        t_mats = []
+        for m in targets:
+            coupled = [c for c in self._coupled_map.get(m, (m,)) if self._loc_buf.get(c) is not None]
+            t_act = sum(self._loc_buf[c].float().to(dev) for c in coupled)
+            t_mats.append(t_act)
+        T = torch.cat(t_mats, 1) if len(t_mats) > 1 else t_mats[0]
         if T.shape[1] > self.target_dim_cap:
             T = T[:, torch.randperm(T.shape[1], device=dev)[: self.target_dim_cap]]
         t = self._prep_cov(Xz, _zscore(self._loc_cond.to(dev)), _zscore(T))
@@ -378,35 +399,45 @@ class MIImportance(tp.importance.Importance):
     @torch.no_grad()
     def __call__(self, group, ch_groups=1, **kwargs):
         assert self._finalized, "call finalize() after the calibration loop"
-        root, root_idxs, consumers = None, None, []
+        root_convs, root_idxs, consumers = [], None, []
         for dep, idxs in group:
             layer = dep.target.module
-            if dep.handler in self._out_fns and root is None and layer in self._convs:
-                root, root_idxs = layer, idxs
+            if dep.handler in self._out_fns and layer in self._convs:
+                if root_idxs is None:
+                    root_idxs = idxs
+                if layer not in root_convs:
+                    root_convs.append(layer)
             elif dep.handler in self._in_fns and layer in self._convs:
-                consumers.append(layer)
-        if root is None:
+                if layer not in consumers:
+                    consumers.append(layer)
+        if not root_convs:
             return self._magnitude_fallback(group, sorted(set(next(iter(group))[1])))
 
         root_idxs = sorted(set(root_idxs))
         dev = self.device
         try:
             terms = []
-            has_loc = self._loc_buf.get(root) is not None
-            if self.w_adjacency != 0 and has_loc:
-                tgts = [c for c in consumers if self._loc_buf.get(c) is not None]
-                if tgts:
-                    terms.append(self._loc_term(root, root_idxs, tgts, self.w_adjacency))
+            has_loc = all(self._loc_buf.get(m) is not None for m in root_convs)
+            anchor = max(root_convs, key=lambda m: self._order.get(m, 0))
 
-            if self.w_mid != 0 and has_loc:
-                mid = self._mid_target(root)
-                if mid is not None:
-                    terms.append(self._loc_term(root, root_idxs, [mid], self.w_mid))
+            if has_loc and (self.w_adjacency != 0 or self.w_mid != 0):
+                loc_act = sum(self._loc_buf[m][:, root_idxs].float().to(dev) for m in root_convs)
 
-            if self.w_output != 0 and self._img_buf.get(root) is not None and self._out_target is not None:
+                if self.w_adjacency != 0:
+                    tgts = [c for c in consumers if self._loc_buf.get(c) is not None]
+                    if tgts:
+                        terms.append(self._loc_term(loc_act, tgts, self.w_adjacency))
+
+                if self.w_mid != 0:
+                    mid = self._mid_target(anchor)
+                    if mid is not None:
+                        terms.append(self._loc_term(loc_act, [mid], self.w_mid))
+
+            if self.w_output != 0 and all(self._img_buf.get(m) is not None for m in root_convs) and self._out_target is not None:
                 b = self.g * self.g
                 cols = (torch.tensor(root_idxs).view(-1, 1) * b + torch.arange(b)).reshape(-1)
-                Xz = _zscore(self._img_buf[root][:, cols].float().to(dev))
+                img_act = sum(self._img_buf[m][:, cols].float().to(dev) for m in root_convs)
+                Xz = _zscore(img_act)
                 t = self._prep_cov(Xz, _zscore(self._img_cond.to(dev)),
                                    _zscore(self._out_target.float().to(dev)))
                 t['w'], t['block'] = self.w_output, b
@@ -415,7 +446,10 @@ class MIImportance(tp.importance.Importance):
             if not terms:
                 return self._magnitude_fallback(group, root_idxs)
             imp = self._greedy(terms, len(root_idxs))
-            self._record_overlap(root, root_idxs, imp)
+            if self.use_magnitude:
+                mag = sum(self._mag(m, root_idxs) for m in root_convs)
+                imp = self._normalize(imp) * (mag / (mag.mean() + _EPS))
+            self._record_overlap(root_convs, root_idxs, imp)
             return imp
         except Exception as e:
             print(f"[MIImportance] group -> magnitude fallback ({type(e).__name__}: {e})")

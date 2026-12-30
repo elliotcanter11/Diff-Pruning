@@ -15,6 +15,25 @@ Usage:
   # Quick sweep (step 0 and 1000 steps, ratios 0.1 and 0.3):
   python run_sweep.py --methods magnitude diffpruning --ratios 0.1 0.3 --steps 0 1000
 
+  # python run_sweep.py --methods magnitude taylor diffpruning mi_adjacency --ratios 0.1 0.2 0.3 --steps 0 1000 2500 5000 --compute_fid --resume
+
+  python run_sweep.py \
+      --output_dir sweep_results_mi \
+      --methods mi_adjacency mi_output mi_mid mi_combined \
+      --ratios 0.1 0.2 0.3 \
+      --steps 0 1000 2500 5000 \
+      --mi_num_locations 16 \
+      --compute_fid \
+      --resume
+
+python run_sweep.py \
+        --output_dir sweep_results_v3 \
+        --methods mi_mid mi_output mi_mid_output mi_mid_output_mag mi_adjacency \
+        --ratios 0.1 0.2 0.3 \
+        --steps 0 1000 2500 5000 \
+        --compute_fid \
+        --resume
+
   # Full sweep with FID and resume:
   python run_sweep.py --methods all --ratios 0.1 0.2 0.3 --steps 0 1000 2500 5000 --compute_fid --resume
 """
@@ -22,9 +41,11 @@ Usage:
 import argparse
 import copy
 import csv
+import glob
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 import time
@@ -44,6 +65,7 @@ from run_workflow import (
     run_pruning,
     run_sampling,
     save_method_meta,
+    start_jupyterhub_heartbeat,
 )
 
 
@@ -224,13 +246,16 @@ def parse_args():
 
     # MI hyperparams
     parser.add_argument("--mi_num_batches", type=int, default=32, help="Calibration batches for MI")
-    parser.add_argument("--mi_num_locations", type=int, default=4, help="Spatial locations sampled per image for MI")
+    parser.add_argument("--mi_num_locations", type=int, default=32, help="Spatial locations sampled per image for MI")
+    parser.add_argument("--mi_max_timestep", type=int, default=450, help="Maximum timestep sampled for MI calibration")
+    parser.add_argument("--mi_out_target_pool", type=int, default=8, help="Pooled grid size of output target for MI (e.g. 8 or 4)")
 
     return parser.parse_args()
 
 
 def main():
     args = parse_args()
+    start_jupyterhub_heartbeat()
     args.run_dir = args.output_dir
 
     # Determine methods
@@ -349,6 +374,19 @@ def main():
                     meta["iters"] = max_step
                     meta["use_ema"] = args.use_ema
                     save_method_meta(method_dir, meta)
+
+                    # Prune intermediate checkpoints not in requested steps to conserve disk space
+                    target_set = set(steps)
+                    p_dir = os.path.join(finetune_dir, "pruned")
+                    if os.path.exists(p_dir):
+                        for f in glob.glob(os.path.join(p_dir, "*.pth")):
+                            b = os.path.basename(f)
+                            m = re.match(r"^unet(?:_ema)?_pruned-(\d+)\.pth$", b)
+                            if m and int(m.group(1)) not in target_set:
+                                try:
+                                    os.remove(f)
+                                except OSError:
+                                    pass
 
             # --- Stage C: Inner Loop - Evaluate Each Step Milestone ---
             for step in steps:

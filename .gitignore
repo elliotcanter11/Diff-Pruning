@@ -3,6 +3,7 @@
 # Generated outputs, datasets, and pretrained checkpoints
 run/
 run*/
+sweep_results*/
 pretrained/
 data/
 

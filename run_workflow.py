@@ -28,6 +28,7 @@ Usage:
 """
 
 import argparse
+import datetime
 import glob
 import json
 import math
@@ -35,7 +36,9 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
+import urllib.request
 
 # Ensure child commands use this python environment and find the local diffusers package
 _repo_root = os.path.dirname(os.path.abspath(__file__))
@@ -55,6 +58,9 @@ ALL_METHODS = [
     "mi_output",
     "mi_mid",
     "mi_combined",
+    "mi_mid_output",
+    "mi_mid_output_mag",
+    "mi_combined_mag",
 ]
 
 METHOD_CONFIGS = {
@@ -101,6 +107,30 @@ METHOD_CONFIGS = {
         "w_mid": 1.0,
         "desc": "Multiscale MI ladder (adjacency + mid-range + output)",
     },
+    "mi_mid_output": {
+        "pruner": "mi",
+        "w_out": 1.0,
+        "w_adj": 0.0,
+        "w_mid": 1.0,
+        "use_mag": False,
+        "desc": "MI mid-range + output terms (no adjacency noise)",
+    },
+    "mi_mid_output_mag": {
+        "pruner": "mi",
+        "w_out": 1.0,
+        "w_adj": 0.0,
+        "w_mid": 1.0,
+        "use_mag": True,
+        "desc": "MI mid-range + output scaled by channel weight magnitude",
+    },
+    "mi_combined_mag": {
+        "pruner": "mi",
+        "w_out": 1.0,
+        "w_adj": 1.0,
+        "w_mid": 1.0,
+        "use_mag": True,
+        "desc": "Full multiscale MI ladder (1.0 adj + 1.0 mid + 1.0 out) scaled by magnitude",
+    },
 }
 
 
@@ -108,6 +138,88 @@ def log(msg, bold=False):
     prefix = "\033[1m" if bold else ""
     suffix = "\033[0m" if bold else ""
     print(f"{prefix}{msg}{suffix}", flush=True)
+
+
+def start_jupyterhub_heartbeat(interval_sec=30):
+    """Background thread that keeps JupyterHub and the local Jupyter ServerApp alive.
+    Prevents jupyterhub-idle-culler from shutting down the server when the browser tab is closed.
+
+    CRITICAL: jupyterhub-idle-culler inspects the single-user ServerApp's last activity.
+    We must ping:
+      1. The local ServerApp API (JUPYTERHUB_SERVICE_URL -> 127.0.0.1:<port>/user/<user>/api/status)
+         to advance ServerApp.web_app.last_activity().
+      2. The central JupyterHub activity endpoint with the proper 'servers' structure.
+    """
+    token = os.environ.get("JUPYTERHUB_API_TOKEN")
+    hub_url = os.environ.get("JUPYTERHUB_ACTIVITY_URL")
+    service_url = os.environ.get("JUPYTERHUB_SERVICE_URL")
+    server_name = os.environ.get("JUPYTERHUB_SERVER_NAME", "")
+
+    if not token or (not hub_url and not service_url):
+        log("  [Heartbeat] Not running inside JupyterHub (environment variables not found).")
+        return None
+
+    local_api_url = None
+    if service_url:
+        local_api_url = service_url.replace("0.0.0.0", "127.0.0.1").rstrip("/") + "/api/status"
+
+    def _ping_local():
+        if not local_api_url:
+            return None
+        req = urllib.request.Request(
+            local_api_url,
+            headers={"Authorization": f"token {token}"},
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status
+
+    def _ping_hub():
+        if not hub_url:
+            return None
+        now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        payload = json.dumps({
+            "servers": {
+                server_name: {
+                    "last_activity": now_iso
+                }
+            },
+            "last_activity": now_iso,
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            hub_url,
+            data=payload,
+            headers={
+                "Authorization": f"token {token}",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status
+
+    try:
+        s_local = _ping_local()
+        s_hub = _ping_hub()
+        log(f"  [Heartbeat] Jupyter keep-alive active (local ServerApp HTTP {s_local}, Hub HTTP {s_hub}; interval={interval_sec}s).")
+    except Exception as e:
+        log(f"  [Heartbeat] Warning: Initial keep-alive ping failed: {e}")
+
+    def _beat():
+        while True:
+            time.sleep(interval_sec)
+            try:
+                _ping_local()
+            except Exception:
+                pass
+            try:
+                _ping_hub()
+            except Exception:
+                pass
+
+    thread = threading.Thread(target=_beat, daemon=True, name="JupyterKeepAlive")
+    thread.start()
+    return thread
 
 
 def run_command(cmd, desc=None, stream=True, capture=False):
@@ -244,6 +356,12 @@ def run_pruning(method_name, cfg, args, save_path):
             f" --mi_num_batches {args.mi_num_batches}"
             f" --mi_num_locations {args.mi_num_locations}"
         )
+        if cfg.get("use_mag", False):
+            cmd += " --mi_use_magnitude"
+        if getattr(args, "mi_max_timestep", None) is not None:
+            cmd += f" --mi_max_timestep {args.mi_max_timestep}"
+        if getattr(args, "mi_out_target_pool", None) is not None:
+            cmd += f" --mi_out_target_pool {args.mi_out_target_pool}"
     elif cfg["pruner"] == "diff-pruning":
         cmd += f" --thr {args.thr}"
 
@@ -475,13 +593,16 @@ def parse_args():
 
     # MI hyperparams
     parser.add_argument("--mi_num_batches", type=int, default=32, help="Number of calibration batches for MI")
-    parser.add_argument("--mi_num_locations", type=int, default=4, help="Spatial locations sampled per image for MI")
+    parser.add_argument("--mi_num_locations", type=int, default=32, help="Spatial locations sampled per image for MI")
+    parser.add_argument("--mi_max_timestep", type=int, default=450, help="Maximum timestep sampled for MI calibration")
+    parser.add_argument("--mi_out_target_pool", type=int, default=8, help="Pooled grid size of output target for MI (e.g. 8 or 4)")
 
     return parser.parse_args()
 
 
 def main():
     args = parse_args()
+    start_jupyterhub_heartbeat()
 
     # Determine methods to run
     if "all" in args.methods:

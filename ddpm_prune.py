@@ -65,7 +65,9 @@ parser.add_argument("--mi_num_batches", type=int, default=32, help="number of ca
 parser.add_argument("--mi_num_locations", type=int, default=4, help="spatial locations sampled per image for the adjacency and mid-range terms")
 parser.add_argument("--mi_out_grid", type=int, default=1, help="per-channel gxg pooled descriptor for the whole-layer output term (1=well-conditioned; 2 keeps spatial but needs ~3x more images)")
 parser.add_argument("--mi_out_target_pool", type=int, default=8, help="pooled grid of the output target for the output term")
-parser.add_argument("--mi_shrinkage", type=float, default=1e-2, help="ridge shrinkage on the covariance for the Gaussian MI estimate")
+parser.add_argument("--mi_shrinkage", type=float, default=1e-3, help="ridge shrinkage on the covariance for the Gaussian MI estimate")
+parser.add_argument("--mi_use_magnitude", action="store_true", help="scale MI importance by channel weight magnitude")
+parser.add_argument("--mi_max_timestep", type=int, default=450, help="maximum timestep sampled for MI calibration (default 450, matching diff-pruning cutoff)")
 
 args = parser.parse_args()
 
@@ -125,6 +127,7 @@ if __name__=='__main__':
                 out_target_pool=args.mi_out_target_pool,
                 shrinkage=args.mi_shrinkage,
                 prune_ratio=args.pruning_ratio,
+                use_magnitude=args.mi_use_magnitude,
             )
         else:
             raise NotImplementedError
@@ -186,8 +189,9 @@ if __name__=='__main__':
                     if isinstance(batch, (list, tuple)):
                         batch = batch[0]
                     batch = batch.to(args.device)
+                    max_t = min(num_train_timesteps, args.mi_max_timestep) if args.mi_max_timestep > 0 else num_train_timesteps
                     timesteps = torch.randint(
-                        0, num_train_timesteps, (batch.shape[0],), device=batch.device
+                        0, max_t, (batch.shape[0],), device=batch.device
                     ).long()
                     step_noise = torch.randn_like(batch)
                     noisy_images = scheduler.add_noise(batch, step_noise, timesteps)
