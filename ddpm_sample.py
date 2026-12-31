@@ -13,6 +13,7 @@ parser.add_argument("--ddim_steps", type=int, default=100)
 parser.add_argument("--pruned_model_ckpt", type=str, default=None)
 parser.add_argument("--seed", type=int, default=0)
 parser.add_argument("--skip_type", type=str, default="uniform")
+parser.add_argument("--mixed_precision", type=str, default="no", choices=["no", "fp16", "bf16"])
 
 args = parser.parse_args()
 
@@ -58,10 +59,16 @@ if __name__ == "__main__":
     # Create subfolders for each process
     save_sub_dir = os.path.join(args.output_dir, 'process_{}'.format(accelerator.process_index))
     os.makedirs(save_sub_dir, exist_ok=True)
-    generator = torch.Generator(device=pipeline.device).manual_seed(args.seed+accelerator.process_index)
+    # CPU generator guarantees identical initial noise across different GPUs / MIG slice sizes
+    generator = torch.Generator(device="cpu").manual_seed(args.seed + accelerator.process_index)
 
     # Disable inner diffusers per-step progress bar so only the outer batch progress bar is shown
     pipeline.set_progress_bar_config(disable=True)
+
+    use_autocast = (accelerator.device.type == "cuda" and args.mixed_precision != "no")
+    amp_dtype = torch.float16 if args.mixed_precision == "fp16" else torch.bfloat16
+    if accelerator.device.type == "cuda":
+        torch.backends.cudnn.benchmark = True
     
     # Sampling
     accelerator.wait_for_everyone()
@@ -69,10 +76,14 @@ if __name__ == "__main__":
         import math
         num_batches = math.ceil(args.total_samples / (args.batch_size * accelerator.num_processes))
         if accelerator.is_main_process:
-            print(f"Sampling {args.total_samples} images with {accelerator.num_processes} process(es)...")
+            print(f"Sampling {args.total_samples} images with {accelerator.num_processes} process(es) (mixed_precision={args.mixed_precision})...")
         saved_count = 0
         for i in tqdm(range(num_batches), disable=not accelerator.is_main_process, desc="Sampling batches"):
-            images = pipeline(batch_size=args.batch_size, num_inference_steps=args.ddim_steps, generator=generator).images
+            if use_autocast:
+                with torch.autocast("cuda", dtype=amp_dtype):
+                    images = pipeline(batch_size=args.batch_size, num_inference_steps=args.ddim_steps, generator=generator).images
+            else:
+                images = pipeline(batch_size=args.batch_size, num_inference_steps=args.ddim_steps, generator=generator).images
             for j, image in enumerate(images):
                 idx = i * args.batch_size + j
                 if idx >= args.total_samples:
